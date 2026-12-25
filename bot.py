@@ -10916,23 +10916,30 @@ async def sheby_build(
 # ══════════════════════════════════════════════════════════════════════════════
 
 SHEBY_TV_WORKFLOW_FILE = "sheby_tv_browser_preview.yml"
+TV_TARGET_CHOICES = [
+    app_commands.Choice(name="Android TV 16 (API 36)", value="android-tv"),
+    app_commands.Choice(name="Google TV 16 (API 36)", value="google-tv"),
+    app_commands.Choice(name="Google TV 16 (16KB page size)", value="google-tv-ps16k"),
+]
 
 
 @bot.tree.command(name="sheby_tv", description="Build Shebyyy/AnymeX (x86_64) and launch Android TV browser preview")
 @app_commands.describe(
     source_branch="Branch to clone from Shebyyy/AnymeX (default: tv)",
     build_type="Build type",
+    tv_target="TV OS image to boot (default: Android TV 16)",
     pr_numbers="PR numbers (comma-separated)",
     tag_override="Version tag override",
     session_minutes="Minutes to keep the browser TV session alive (default: 20)",
 )
 @app_commands.autocomplete(source_branch=_sheby_branch_autocomplete)
-@app_commands.choices(build_type=BUILD_TYPE_CHOICES)
+@app_commands.choices(build_type=BUILD_TYPE_CHOICES, tv_target=TV_TARGET_CHOICES)
 @has_allowed_role()
 async def sheby_tv(
     interaction: discord.Interaction,
     build_type: app_commands.Choice[str],
     source_branch: str = "tv",
+    tv_target: app_commands.Choice[str] = None,
     pr_numbers: str = "",
     tag_override: str = "",
     session_minutes: str = "20",
@@ -10940,12 +10947,14 @@ async def sheby_tv(
     await interaction.response.defer()
 
     discord_user_id = str(interaction.user.id)
+    selected_target = tv_target.value if tv_target else "android-tv"
 
     payload = {
         "ref": GITHUB_BRANCH,
         "inputs": {
             "source_branch": source_branch,
             "build_type": build_type.value,
+            "tv_target": selected_target,
             "pr_numbers": pr_numbers,
             "tag_override": tag_override,
             "session_minutes": session_minutes,
@@ -10967,6 +10976,7 @@ async def sheby_tv(
         embed.add_field(name="Source Repo", value=f"`{SHEBY_SOURCE_REPO}`", inline=True)
         embed.add_field(name="Branch",      value=f"`{source_branch}`",     inline=True)
         embed.add_field(name="Build Type",  value=f"`{build_type.value}`",  inline=True)
+        embed.add_field(name="TV Target",   value=f"`{selected_target}` (API 36)", inline=True)
         embed.add_field(name="Arch",        value="`x86_64`",               inline=True)
         embed.add_field(name="Session",     value=f"`{session_minutes} min`", inline=True)
         if pr_numbers:
