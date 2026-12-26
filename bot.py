@@ -7823,48 +7823,40 @@ async def flutter_version(
     stable_preview = ", ".join(stable[:15]) if stable else "(none)"
     beta_preview = ", ".join(beta[:8]) if beta else "(none)"
 
-    embed = discord.Embed(
-        title="Flutter Versions (AnymeX-Preview workflows)",
-        color=0x3498DB,
-    )
-    embed.add_field(
-        name="What we have (from GitHub, real lines)",
-        value="\n".join(have_lines)[:1024] if have_lines else "(none)",
-        inline=False,
-    )
-    embed.add_field(
-        name="Real stable versions (Flutter releases feed)",
-        value=f"latest: `{current_stable}`\n{stable_preview}",
-        inline=False,
-    )
-    embed.add_field(
-        name="Real beta versions (Flutter releases feed)",
-        value=beta_preview,
-        inline=False,
-    )
-    if problems:
-        embed.add_field(name="Problems", value="\n".join(problems)[:1024], inline=False)
-
     if not requested:
-        embed.set_footer(text="Pass version:<x.y.z> to preview a change. Source: storage.googleapis.com/flutter_infra_release")
+        embed = discord.Embed(title="Flutter Versions (AnymeX-Preview workflows)", color=0x3498DB)
+        embed.add_field(
+            name="What we have (from GitHub, real lines)",
+            value="\n".join(have_lines)[:1024] if have_lines else "(none)",
+            inline=False,
+        )
+        embed.add_field(
+            name="Real stable versions (Flutter releases feed)",
+            value=f"latest: `{current_stable}`\n{stable_preview}",
+            inline=False,
+        )
+        embed.add_field(
+            name="Real beta versions (Flutter releases feed)",
+            value=beta_preview,
+            inline=False,
+        )
+        if problems:
+            embed.add_field(name="Problems", value="\n".join(problems)[:1024], inline=False)
+        embed.set_footer(text="Pick a version from autocomplete to preview a change.")
         await interaction.followup.send(embed=embed)
         return
 
     known = set(stable) | set(beta)
     if requested not in known:
-        embed.color = 0xE74C3C
-        embed.add_field(
-            name="Blocked",
-            value=f"`{requested}` is not in the real Flutter releases list. Pick a real version from the list above.",
-            inline=False,
-        )
+        embed = discord.Embed(title="Flutter version blocked", color=0xE74C3C)
+        embed.description = f"`{requested}` is not in the real Flutter releases list.\nLatest stable: `{current_stable}`"
         embed.set_footer(text="No changes made.")
         await interaction.followup.send(embed=embed)
         return
 
     if problems:
-        embed.color = 0xE74C3C
-        embed.add_field(name="Blocked", value="Resolve the problems above before changing.", inline=False)
+        embed = discord.Embed(title="Flutter version blocked", color=0xE74C3C)
+        embed.description = "\n".join(problems)[:4000]
         embed.set_footer(text="No changes made.")
         await interaction.followup.send(embed=embed)
         return
@@ -7875,13 +7867,12 @@ async def flutter_version(
         changes.append(
             f"`{item['file']}:{item['line_no']}`{marker}\n  before: `{item['before'].strip()}`\n  after:  `{item['after'].strip()}`"
         )
-    embed.color = 0xF39C12
-    embed.add_field(
-        name=f"Preview change → {requested} (not applied)",
-        value="\n".join(changes)[:1024] or "(no changes)",
-        inline=False,
+    embed = discord.Embed(
+        title=f"Update Flutter to {requested}?",
+        description="\n".join(changes)[:4000] or "(no changes)",
+        color=0xF39C12,
     )
-    embed.set_footer(text="Confirm to apply. This will commit to GitHub. Source: Flutter releases feed.")
+    embed.set_footer(text="Confirm to apply. Cancel to stop. Only these exact lines will change.")
 
     view = FlutterVersionConfirmView(interaction.user.id, planned, requested)
     msg = await interaction.followup.send(embed=embed, view=view, wait=True)
