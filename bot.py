@@ -7581,11 +7581,11 @@ async def build(
 
 # ══════════════════════════════════════════════════════════════════════════════
 PREVIEW_WORKFLOW_FILES = [
-    "build.yml",
-    "beta_manual.yml",
-    "fork_build_manual.yml",
-    "sheby_alpha_manual.yml",
-    "sheby_tv_browser_preview.yml",
+    ".github/workflows/build.yml",
+    ".github/workflows/beta_manual.yml",
+    ".github/workflows/fork_build_manual.yml",
+    ".github/workflows/sheby_alpha_manual.yml",
+    ".github/workflows/sheby_tv_browser_preview.yml",
 ]
 FLUTTER_RELEASES_URL = "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json"
 FLUTTER_VERSION_RE = re.compile(r'^(\s*FLUTTER_VERSION:\s*")([^"]+)(")\s*$', re.MULTILINE)
@@ -7761,11 +7761,11 @@ class FlutterVersionConfirmView(discord.ui.View):
 )
 @app_commands.choices(workflow=[
     app_commands.Choice(name="all (preview workflows)", value="all"),
-    app_commands.Choice(name="build.yml", value="build.yml"),
-    app_commands.Choice(name="beta_manual.yml", value="beta_manual.yml"),
-    app_commands.Choice(name="fork_build_manual.yml", value="fork_build_manual.yml"),
-    app_commands.Choice(name="sheby_alpha_manual.yml", value="sheby_alpha_manual.yml"),
-    app_commands.Choice(name="sheby_tv_browser_preview.yml", value="sheby_tv_browser_preview.yml"),
+    app_commands.Choice(name="build.yml", value=".github/workflows/build.yml"),
+    app_commands.Choice(name="beta_manual.yml", value=".github/workflows/beta_manual.yml"),
+    app_commands.Choice(name="fork_build_manual.yml", value=".github/workflows/fork_build_manual.yml"),
+    app_commands.Choice(name="sheby_alpha_manual.yml", value=".github/workflows/sheby_alpha_manual.yml"),
+    app_commands.Choice(name="sheby_tv_browser_preview.yml", value=".github/workflows/sheby_tv_browser_preview.yml"),
 ])
 @app_commands.autocomplete(version=_flutter_version_autocomplete)
 @has_allowed_role()
