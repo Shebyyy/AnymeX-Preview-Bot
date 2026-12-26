@@ -7589,9 +7589,17 @@ PREVIEW_WORKFLOW_FILES = [
 ]
 FLUTTER_RELEASES_URL = "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json"
 FLUTTER_VERSION_RE = re.compile(r'^(\s*FLUTTER_VERSION:\s*")([^"]+)(")\s*$', re.MULTILINE)
+_flutter_versions_cache: dict = {"at": 0.0, "stable": [], "beta": []}
 
 
 async def fetch_flutter_versions(session: aiohttp.ClientSession) -> dict:
+    now = time.time()
+    if _flutter_versions_cache["stable"] and (now - _flutter_versions_cache["at"]) < 300:
+        return {
+            "stable": _flutter_versions_cache["stable"],
+            "beta": _flutter_versions_cache["beta"],
+            "current_stable": _flutter_versions_cache["stable"][0] if _flutter_versions_cache["stable"] else None,
+        }
     async with session.get(FLUTTER_RELEASES_URL, timeout=aiohttp.ClientTimeout(total=15)) as r:
         if r.status != 200:
             body = await r.text()
@@ -7613,11 +7621,38 @@ async def fetch_flutter_versions(session: aiohttp.ClientSession) -> dict:
         elif ch == "beta" and v not in seen_b:
             seen_b.add(v)
             beta.append(v)
+    _flutter_versions_cache["at"] = now
+    _flutter_versions_cache["stable"] = stable
+    _flutter_versions_cache["beta"] = beta
     return {
         "stable": stable,
         "beta": beta,
-        "current_stable": (data.get("current_release") or {}).get("stable"),
+        "current_stable": stable[0] if stable else None,
     }
+
+
+async def _flutter_version_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    try:
+        async with aiohttp.ClientSession() as session:
+            versions = await fetch_flutter_versions(session)
+    except Exception:
+        return []
+    current = (current or "").strip().lower()
+    items = []
+    for v in versions.get("stable", []):
+        label = f"{v} (stable)"
+        if not current or current in v.lower() or current in label.lower():
+            items.append(app_commands.Choice(name=label[:100], value=v))
+        if len(items) >= 20:
+            break
+    if len(items) < 25:
+        for v in versions.get("beta", [])[:10]:
+            label = f"{v} (beta)"
+            if not current or current in v.lower() or current in label.lower():
+                items.append(app_commands.Choice(name=label[:100], value=v))
+            if len(items) >= 25:
+                break
+    return items[:25]
 
 
 def find_flutter_version_line(text: str):
@@ -7732,6 +7767,7 @@ class FlutterVersionConfirmView(discord.ui.View):
     app_commands.Choice(name="sheby_alpha_manual.yml", value="sheby_alpha_manual.yml"),
     app_commands.Choice(name="sheby_tv_browser_preview.yml", value="sheby_tv_browser_preview.yml"),
 ])
+@app_commands.autocomplete(version=_flutter_version_autocomplete)
 @has_allowed_role()
 async def flutter_version(
     interaction: discord.Interaction,
