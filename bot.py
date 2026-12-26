@@ -4705,6 +4705,58 @@ async def write_users(session: aiohttp.ClientSession, users: dict, sha, commit_m
     return await github_write_json(session, FILE_USERS, users, sha, commit_msg, repo=USERDATA_REPO, branch=USERDATA_BRANCH)
 
 
+async def github_read_file(session: aiohttp.ClientSession, filepath: str, *, repo: str | None = None, branch: str | None = None) -> tuple[str | None, str | None]:
+    _repo = repo or GITHUB_REPO
+    _branch = branch or GITHUB_BRANCH
+    async with session.get(
+        f"{GITHUB_API}/repos/{GITHUB_OWNER}/{_repo}/contents/{filepath}?ref={_branch}",
+        headers=gh_headers(),
+        timeout=aiohttp.ClientTimeout(total=15),
+    ) as r:
+        if r.status == 404:
+            return None, None
+        if r.status != 200:
+            body = await r.text()
+            raise RuntimeError(f"GitHub read failed {r.status}: {body[:200]}")
+        data = await r.json()
+        content = base64.b64decode(data["content"]).decode("utf-8")
+        return content, data.get("sha")
+
+
+async def github_write_file(
+    session: aiohttp.ClientSession, filepath: str, text: str, sha: str | None, commit_msg: str, *, repo: str | None = None, branch: str | None = None
+) -> bool:
+    _repo = repo or GITHUB_REPO
+    _branch = branch or GITHUB_BRANCH
+    for attempt in range(2):
+        payload = {
+            "message": commit_msg,
+            "content": base64.b64encode(text.encode("utf-8")).decode(),
+            "branch": _branch,
+        }
+        if sha:
+            payload["sha"] = sha
+        async with session.put(
+            f"{GITHUB_API}/repos/{GITHUB_OWNER}/{_repo}/contents/{filepath}",
+            headers=gh_headers(),
+            json=payload,
+            timeout=aiohttp.ClientTimeout(total=20),
+        ) as r:
+            if r.status in (200, 201):
+                return True
+            body = await r.text()
+            if attempt == 0 and r.status in (409, 422) and sha:
+                print(f"[GitHub Write] SHA conflict for {filepath} — re-reading for retry...", flush=True)
+                try:
+                    _, sha = await github_read_file(session, filepath, repo=_repo, branch=_branch)
+                except Exception:
+                    pass
+                continue
+            print(f"[GitHub Write FAIL] {filepath} in {_repo}/{_branch} — status={r.status} sha={'yes' if sha else 'no'} body={body[:300]}", flush=True)
+            return False
+    return False
+
+
 # ── AniList helper ─────────────────────────────────────────────────────────────
 
 
@@ -7528,6 +7580,278 @@ async def build(
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+PREVIEW_WORKFLOW_FILES = [
+    "build.yml",
+    "beta_manual.yml",
+    "fork_build_manual.yml",
+    "sheby_alpha_manual.yml",
+    "sheby_tv_browser_preview.yml",
+]
+FLUTTER_RELEASES_URL = "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json"
+FLUTTER_VERSION_RE = re.compile(r'^(\s*FLUTTER_VERSION:\s*")([^"]+)(")\s*$', re.MULTILINE)
+
+
+async def fetch_flutter_versions(session: aiohttp.ClientSession) -> dict:
+    async with session.get(FLUTTER_RELEASES_URL, timeout=aiohttp.ClientTimeout(total=15)) as r:
+        if r.status != 200:
+            body = await r.text()
+            raise RuntimeError(f"Flutter releases fetch failed {r.status}: {body[:200]}")
+        data = await r.json()
+    releases = data.get("releases", [])
+    stable = []
+    beta = []
+    seen_s = set()
+    seen_b = set()
+    for rel in releases:
+        v = rel.get("version")
+        ch = rel.get("channel")
+        if not v:
+            continue
+        if ch == "stable" and v not in seen_s:
+            seen_s.add(v)
+            stable.append(v)
+        elif ch == "beta" and v not in seen_b:
+            seen_b.add(v)
+            beta.append(v)
+    return {
+        "stable": stable,
+        "beta": beta,
+        "current_stable": (data.get("current_release") or {}).get("stable"),
+    }
+
+
+def find_flutter_version_line(text: str):
+    matches = list(FLUTTER_VERSION_RE.finditer(text))
+    if len(matches) != 1:
+        return None, matches
+    m = matches[0]
+    line_no = text[:m.start()].count("\n") + 1
+    line = m.group(0)
+    return {
+        "line_no": line_no,
+        "line": line,
+        "version": m.group(2),
+        "new_line": m.group(1) + "{VERSION}" + m.group(3),
+    }, matches
+
+
+class FlutterVersionConfirmView(discord.ui.View):
+    def __init__(self, requester_id: int, planned: list[dict], version: str):
+        super().__init__(timeout=120)
+        self.requester_id = requester_id
+        self.planned = planned
+        self.version = version
+        self.done = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.requester_id:
+            await interaction.response.send_message("Only the command requester can confirm this.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Apply", style=discord.ButtonStyle.danger)
+    async def apply(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.done:
+            await interaction.response.send_message("Already handled.", ephemeral=True)
+            return
+        self.done = True
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.edit_message(view=self)
+        results = []
+        async with aiohttp.ClientSession() as session:
+            for item in self.planned:
+                fresh_text, fresh_sha = await github_read_file(
+                    session, item["file"], repo=GITHUB_REPO, branch=GITHUB_BRANCH
+                )
+                if fresh_text is None:
+                    results.append(f"❌ `{item['file']}` — file not found on re-read")
+                    continue
+                info, matches = find_flutter_version_line(fresh_text)
+                if info is None:
+                    results.append(f"❌ `{item['file']}` — FLUTTER_VERSION line no longer uniquely matched (found {len(matches)})")
+                    continue
+                if info["version"] == self.version:
+                    results.append(f"⏭️ `{item['file']}` — already `{self.version}`")
+                    continue
+                before_line = info["line"]
+                after_line = info["new_line"].replace("{VERSION}", self.version)
+                new_text = fresh_text.replace(before_line, after_line, 1)
+                if new_text == fresh_text:
+                    results.append(f"❌ `{item['file']}` — no change produced")
+                    continue
+                ok = await github_write_file(
+                    session,
+                    item["file"],
+                    new_text,
+                    fresh_sha,
+                    f"chore(ci): bump Flutter to {self.version} in {item['file']}",
+                    repo=GITHUB_REPO,
+                    branch=GITHUB_BRANCH,
+                )
+                if ok:
+                    results.append(f"✅ `{item['file']}` — `{info['version']}` → `{self.version}` (line {info['line_no']})")
+                else:
+                    results.append(f"❌ `{item['file']}` — write failed")
+        embed = discord.Embed(
+            title=f"Flutter version update: {self.version}",
+            description="\n".join(results)[:4000],
+            color=0x2EA043 if all(x.startswith("✅") or x.startswith("⏭️") for x in results) else 0xE67E22,
+        )
+        embed.set_footer(text=f"Applied by {interaction.user.display_name}")
+        await interaction.followup.send(embed=embed)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.done:
+            await interaction.response.send_message("Already handled.", ephemeral=True)
+            return
+        self.done = True
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.edit_message(content="Cancelled.", embed=None, view=self)
+
+    async def on_timeout(self):
+        if self.done:
+            return
+        self.done = True
+        for child in self.children:
+            child.disabled = True
+
+
+@bot.tree.command(name="flutter_version", description="Show or update Flutter version in AnymeX-Preview workflows")
+@app_commands.describe(
+    version="Target Flutter version (e.g. 3.50.4). Leave empty to show current + available versions.",
+    workflow="Workflow file to target (default: all preview workflows)",
+)
+@app_commands.choices(workflow=[
+    app_commands.Choice(name="all (preview workflows)", value="all"),
+    app_commands.Choice(name="build.yml", value="build.yml"),
+    app_commands.Choice(name="beta_manual.yml", value="beta_manual.yml"),
+    app_commands.Choice(name="fork_build_manual.yml", value="fork_build_manual.yml"),
+    app_commands.Choice(name="sheby_alpha_manual.yml", value="sheby_alpha_manual.yml"),
+    app_commands.Choice(name="sheby_tv_browser_preview.yml", value="sheby_tv_browser_preview.yml"),
+])
+@has_allowed_role()
+async def flutter_version(
+    interaction: discord.Interaction,
+    version: str = "",
+    workflow: app_commands.Choice[str] | None = None,
+):
+    await interaction.response.defer()
+    target_files = PREVIEW_WORKFLOW_FILES if (workflow is None or workflow.value == "all") else [workflow.value]
+    requested = (version or "").strip()
+    if requested.startswith("v"):
+        requested = requested[1:]
+
+    async with aiohttp.ClientSession() as session:
+        try:
+            versions = await fetch_flutter_versions(session)
+        except Exception as e:
+            await interaction.followup.send(f"❌ Failed to fetch real Flutter versions: `{e}`")
+            return
+
+        stable = versions["stable"]
+        beta = versions["beta"]
+        current_stable = stable[0] if stable else "unknown"
+
+        have_lines = []
+        planned = []
+        problems = []
+        for wf in target_files:
+            try:
+                text, sha = await github_read_file(session, wf, repo=GITHUB_REPO, branch=GITHUB_BRANCH)
+            except Exception as e:
+                problems.append(f"`{wf}` — read failed: `{e}`")
+                continue
+            if text is None:
+                problems.append(f"`{wf}` — not found in `{GITHUB_OWNER}/{GITHUB_REPO}@{GITHUB_BRANCH}`")
+                continue
+            info, matches = find_flutter_version_line(text)
+            if info is None:
+                problems.append(f"`{wf}` — FLUTTER_VERSION line not uniquely matched (found {len(matches)})")
+                continue
+            before_line = info["line"]
+            have_lines.append(f"`{wf}:{info['line_no']}` → `{info['version']}`  |  `{before_line.strip()}`")
+            if requested:
+                after_line = info["new_line"].replace("{VERSION}", requested)
+                planned.append({
+                    "file": wf,
+                    "sha": sha,
+                    "line_no": info["line_no"],
+                    "before": before_line,
+                    "after": after_line,
+                    "current": info["version"],
+                })
+
+    stable_preview = ", ".join(stable[:15]) if stable else "(none)"
+    beta_preview = ", ".join(beta[:8]) if beta else "(none)"
+
+    embed = discord.Embed(
+        title="Flutter Versions (AnymeX-Preview workflows)",
+        color=0x3498DB,
+    )
+    embed.add_field(
+        name="What we have (from GitHub, real lines)",
+        value="\n".join(have_lines)[:1024] if have_lines else "(none)",
+        inline=False,
+    )
+    embed.add_field(
+        name="Real stable versions (Flutter releases feed)",
+        value=f"latest: `{current_stable}`\n{stable_preview}",
+        inline=False,
+    )
+    embed.add_field(
+        name="Real beta versions (Flutter releases feed)",
+        value=beta_preview,
+        inline=False,
+    )
+    if problems:
+        embed.add_field(name="Problems", value="\n".join(problems)[:1024], inline=False)
+
+    if not requested:
+        embed.set_footer(text="Pass version:<x.y.z> to preview a change. Source: storage.googleapis.com/flutter_infra_release")
+        await interaction.followup.send(embed=embed)
+        return
+
+    known = set(stable) | set(beta)
+    if requested not in known:
+        embed.color = 0xE74C3C
+        embed.add_field(
+            name="Blocked",
+            value=f"`{requested}` is not in the real Flutter releases list. Pick a real version from the list above.",
+            inline=False,
+        )
+        embed.set_footer(text="No changes made.")
+        await interaction.followup.send(embed=embed)
+        return
+
+    if problems:
+        embed.color = 0xE74C3C
+        embed.add_field(name="Blocked", value="Resolve the problems above before changing.", inline=False)
+        embed.set_footer(text="No changes made.")
+        await interaction.followup.send(embed=embed)
+        return
+
+    changes = []
+    for item in planned:
+        marker = " (already)" if item["current"] == requested else ""
+        changes.append(
+            f"`{item['file']}:{item['line_no']}`{marker}\n  before: `{item['before'].strip()}`\n  after:  `{item['after'].strip()}`"
+        )
+    embed.color = 0xF39C12
+    embed.add_field(
+        name=f"Preview change → {requested} (not applied)",
+        value="\n".join(changes)[:1024] or "(no changes)",
+        inline=False,
+    )
+    embed.set_footer(text="Confirm to apply. This will commit to GitHub. Source: Flutter releases feed.")
+
+    view = FlutterVersionConfirmView(interaction.user.id, planned, requested)
+    msg = await interaction.followup.send(embed=embed, view=view, wait=True)
+    view.message = msg
+
+
 # /create_tag
 # ══════════════════════════════════════════════════════════════════════════════
 
